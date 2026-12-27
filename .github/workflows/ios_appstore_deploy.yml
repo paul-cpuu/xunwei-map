@@ -15,7 +15,6 @@ jobs:
     env:
       IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
       IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
-      IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
       ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
@@ -46,7 +45,7 @@ jobs:
           ls -la XunweiFoodMap
           xcodebuild -list -project XunweiFoodMap/XunweiFoodMap.xcodeproj
 
-      - name: Install Signing Keychain and App Store Connect API Key
+      - name: Install Signing Keychain and Live Fetch Provisioning Profile via Apple API
         run: |
           set -euo pipefail
           KEYCHAIN_PATH="$RUNNER_TEMP/xunwei-signing.keychain-db"
@@ -59,7 +58,6 @@ jobs:
           echo "KEY_P8_PATH=$KEY_P8_PATH" >> "$GITHUB_ENV"
 
           echo "$IOS_DIST_CERT_P12_BASE64" | tr -d " \n\r" | base64 --decode > "$RUNNER_TEMP/dist.p12"
-          echo "$IOS_PROVISION_PROFILE_BASE64" | tr -d " \n\r" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
 
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
@@ -69,70 +67,60 @@ jobs:
           security import "$RUNNER_TEMP/AppleWWDRCAG3.cer" -k "$KEYCHAIN_PATH" -A
           security import "$RUNNER_TEMP/dist.p12" -P "$IOS_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
 
-          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db /Library/Keychains/System.keychain
+          security default-keychain -s "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security find-identity -v -p codesigning "$KEYCHAIN_PATH"
 
-          rm -rf "$HOME/Library/MobileDevice/Provisioning Profiles"
+          # Fetch pristine provisioning profile directly from Apple App Store Connect API
+          node - <<'JS'
+          const fs = require('fs');
+          const crypto = require('crypto');
+          const keyId = process.env.ASC_KEY_ID;
+          const issuerId = process.env.ASC_ISSUER_ID;
+          const p8 = fs.readFileSync(`${process.env.HOME}/.appstoreconnect/private_keys/AuthKey_${keyId}.p8`, 'utf8');
+          const header = Buffer.from(JSON.stringify({ alg: 'ES256', kid: keyId, typ: 'JWT' })).toString('base64url');
+          const now = Math.floor(Date.now() / 1000);
+          const payload = Buffer.from(JSON.stringify({ iss: issuerId, iat: now - 10, exp: now + 900, aud: 'appstoreconnect-v1' })).toString('base64url');
+          const data = header + '.' + payload;
+          const sig = crypto.sign('sha256', Buffer.from(data), { key: p8, dsaEncoding: 'ieee-p1363' }).toString('base64url');
+          const token = data + '.' + sig;
+
+          (async () => {
+            const res = await fetch('https://api.appstoreconnect.apple.com/v1/profiles/T8L3T8GQ33', {
+              headers: { Authorization: 'Bearer ' + token }
+            });
+            if (!res.ok) throw new Error('Profile fetch failed: ' + res.status + ' ' + await res.text());
+            const json = await res.json();
+            const raw = Buffer.from(json.data.attributes.profileContent, 'base64');
+            const outPath = `${process.env.RUNNER_TEMP}/live_profile.mobileprovision`;
+            fs.writeFileSync(outPath, raw);
+            console.log('Fetched live profile bytes:', raw.length, 'UUID:', json.data.attributes.uuid, 'Name:', json.data.attributes.name);
+          })().catch(e => { console.error(e); process.exit(1); });
+          JS
+
+          # Verify CMS signature & extract UUID + Name
+          security cms -D -i "$RUNNER_TEMP/live_profile.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/profile.plist")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/profile.plist")
+          echo "Verified Live Profile: $PROFILE_NAME ($PROFILE_UUID)"
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          cp "$RUNNER_TEMP/live_profile.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+          cp "$RUNNER_TEMP/live_profile.mobileprovision" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+
+          echo "PROFILE_UUID=$PROFILE_UUID" >> "$GITHUB_ENV"
+          echo "PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
 
       - name: Build, Archive, and Export IPA
         run: |
           set -euo pipefail
           ARCHIVE_PATH="$RUNNER_TEMP/XunweiFoodMap.xcarchive"
           EXPORT_DIR="$RUNNER_TEMP/ipa_out"
-          AUTO_EXPORT_PLIST="$RUNNER_TEMP/AutoExportOptions.plist"
+          EXPORT_PLIST="$RUNNER_TEMP/ExportOptions.plist"
 
-          cat > "$AUTO_EXPORT_PLIST" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>method</key>
-            <string>app-store-connect</string>
-            <key>signingStyle</key>
-            <string>automatic</string>
-            <key>teamID</key>
-            <string>94X47499NT</string>
-            <key>uploadSymbols</key>
-            <true/>
-          </dict>
-          </plist>
-          EOF
-
-          if xcodebuild -project XunweiFoodMap/XunweiFoodMap.xcodeproj \
-            -scheme XunweiFoodMap \
-            -configuration Release \
-            -destination "generic/platform=iOS" \
-            -archivePath "$ARCHIVE_PATH" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$KEY_P8_PATH" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-            CODE_SIGN_STYLE=Automatic \
-            DEVELOPMENT_TEAM="94X47499NT" \
-            CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER}" \
-            MARKETING_VERSION="1.0" \
-            clean archive && \
-            xcodebuild -exportArchive \
-              -archivePath "$ARCHIVE_PATH" \
-              -exportOptionsPlist "$AUTO_EXPORT_PLIST" \
-              -exportPath "$EXPORT_DIR" \
-              -allowProvisioningUpdates \
-              -authenticationKeyPath "$KEY_P8_PATH" \
-              -authenticationKeyID "$ASC_KEY_ID" \
-              -authenticationKeyIssuerID "$ASC_ISSUER_ID"; then
-            echo "Automatic Cloud Signing Archive & Export succeeded!"
-          else
-            echo "Automatic signing returned non-zero; running Xcode 26 UserData Manual Profile fallback..."
-            security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/profile.plist"
-            PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/profile.plist")
-            PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/profile.plist")
-            XCODE26_PROFILES_DIR="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
-            mkdir -p "$XCODE26_PROFILES_DIR"
-            cp "$RUNNER_TEMP/profile.mobileprovision" "$XCODE26_PROFILES_DIR/${PROFILE_UUID}.mobileprovision"
-
-            MANUAL_EXPORT_PLIST="$RUNNER_TEMP/ManualExportOptions.plist"
-            cat > "$MANUAL_EXPORT_PLIST" <<EOF
+          cat > "$EXPORT_PLIST" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -143,38 +131,34 @@ jobs:
             <string>manual</string>
             <key>teamID</key>
             <string>94X47499NT</string>
-            <key>signingCertificate</key>
-            <string>iPhone Distribution</string>
             <key>uploadSymbols</key>
             <true/>
             <key>provisioningProfiles</key>
             <dict>
               <key>com.cyb.xunweimap</key>
-              <string>${PROFILE_NAME}</string>
+              <string>${PROFILE_UUID}</string>
             </dict>
           </dict>
           </plist>
           EOF
 
-            xcodebuild -project XunweiFoodMap/XunweiFoodMap.xcodeproj \
-              -scheme XunweiFoodMap \
-              -configuration Release \
-              -destination "generic/platform=iOS" \
-              -archivePath "$ARCHIVE_PATH" \
-              CODE_SIGN_STYLE=Manual \
-              DEVELOPMENT_TEAM="94X47499NT" \
-              CODE_SIGN_IDENTITY="iPhone Distribution" \
-              PROVISIONING_PROFILE_SPECIFIER="${PROFILE_NAME}" \
-              PROVISIONING_PROFILE="" \
-              CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER}" \
-              MARKETING_VERSION="1.0" \
-              clean archive
+          xcodebuild -project XunweiFoodMap/XunweiFoodMap.xcodeproj \
+            -scheme XunweiFoodMap \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="94X47499NT" \
+            CODE_SIGN_IDENTITY="iPhone Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="${PROFILE_UUID}" \
+            CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER}" \
+            MARKETING_VERSION="1.0" \
+            clean archive
 
-            xcodebuild -exportArchive \
-              -archivePath "$ARCHIVE_PATH" \
-              -exportOptionsPlist "$MANUAL_EXPORT_PLIST" \
-              -exportPath "$EXPORT_DIR"
-          fi
+          xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportOptionsPlist "$EXPORT_PLIST" \
+            -exportPath "$EXPORT_DIR"
 
           ls -lh "$EXPORT_DIR"
 
