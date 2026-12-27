@@ -35,7 +35,14 @@ jobs:
       - name: Unpack XunweiFoodMap project
         run: |
           set -euo pipefail
-          unzip -q -o XunweiFoodMap_bundle.zip
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("XunweiFoodMap_bundle.zip", "r") as zf:
+              for info in zf.infolist():
+                  if info.filename.endswith(".command") or any(ord(c) > 127 for c in info.filename):
+                      continue
+                  zf.extract(info, ".")
+          PY
           ls -la XunweiFoodMap
           xcodebuild -list -project XunweiFoodMap/XunweiFoodMap.xcodeproj
 
